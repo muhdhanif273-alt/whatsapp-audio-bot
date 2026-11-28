@@ -15,34 +15,51 @@ const { spawn } = require('child_process');
 
 const PACK = process.env.PACK_NAME || 'My Stickers';
 const AUTHOR = process.env.AUTHOR || 'Sticker Bot';
-const PHONE = process.env.PHONE_NUMBER;
+const PHONE = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const MAX_VIDEO_SECONDS = 10;
 
 let currentSock = null;
+let isOpen = false;
+
+const page = (body) =>
+  `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">` +
+  `<body style="font-family:sans-serif;text-align:center;padding:24px;background:#111;color:#fff">${body}</body>`;
 
 http
   .createServer(async (req, res) => {
-    if (req.url === '/pair') {
-      if (!currentSock || !PHONE || currentSock.authState.creds.registered) {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        return res.end('Already linked, or not ready yet. Wait 20 seconds and reload.');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+
+    if (req.url.startsWith('/pair')) {
+      if (isOpen || (currentSock && currentSock.authState.creds.registered)) {
+        return res.end(page('<h2>Already linked ✅</h2><p>The bot is connected to WhatsApp.</p>'));
+      }
+      if (!PHONE) {
+        return res.end(page('<h2>PHONE_NUMBER is not set</h2><p>Add it in Render → Environment.</p>'));
+      }
+      if (!currentSock) {
+        return res.end(page('<h2>Starting...</h2><p>Wait 20 seconds, then <a style="color:#4af" href="/pair">tap here</a>.</p>'));
       }
       try {
         const code = await currentSock.requestPairingCode(PHONE);
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        return res.end(
-          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
-          `<h1 style="font-size:20vw;font-family:monospace;text-align:center">${code}</h1>` +
-          `<p style="text-align:center;font-size:5vw">Type this in WhatsApp now</p>`
-        );
+        return res.end(page(
+          `<p>Type this in WhatsApp now:</p>` +
+          `<h1 style="font-size:16vw;letter-spacing:4px;font-family:monospace">${code}</h1>` +
+          `<p>Expired? <a style="color:#4af" href="/pair">Get a new code</a></p>`
+        ));
       } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'text/plain' });
-        return res.end('Failed: ' + e.message);
+        return res.end(page(
+          `<h2>Could not get a code</h2><p>${e.message}</p>` +
+          `<p><a style="color:#4af" href="/pair">Try again</a> in 20 seconds.</p>`
+        ));
       }
     }
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Sticker bot is running');
+
+    return res.end(page(
+      `<h2>Sticker bot is running</h2>` +
+      `<p>Status: ${isOpen ? 'Linked ✅' : 'Not linked yet'}</p>` +
+      (isOpen ? '' : `<p><a style="color:#4af;font-size:22px" href="/pair">Get pairing code</a></p>`)
+    ));
   })
   .listen(process.env.PORT || 3000);
 
@@ -92,14 +109,19 @@ async function start() {
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
-    if (connection === 'open') console.log('Connected to WhatsApp');
+    if (connection === 'open') {
+      isOpen = true;
+      console.log('Connected to WhatsApp');
+    }
     if (connection === 'close') {
+      isOpen = false;
       const code = lastDisconnect?.error?.output?.statusCode;
+      console.log('Connection closed, code:', code);
       if (code === DisconnectReason.loggedOut) {
         console.log('Logged out. Clear the auth folder and pair again.');
       } else {
         console.log('Reconnecting...');
-        start();
+        setTimeout(start, 2000);
       }
     }
   });
