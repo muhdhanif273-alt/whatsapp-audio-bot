@@ -1,15 +1,7 @@
-FROM node:20-bookworm-slim
-
+FROM node:20-slim
+RUN apt-get update && apt-get install -y ffmpeg webp git && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-
-RUN apt-get update && apt-get install -y ffmpeg git && rm -rf /var/lib/apt/lists/*
-
 COPY package*.json ./
-
-RUN npm install
-
+RUN npm install --omit=dev
 COPY . .
-
-EXPOSE 10000
-
-CMD ["npm", "start"]
+CMD ["node", "index.js"]
