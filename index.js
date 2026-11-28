@@ -1,260 +1,180 @@
-
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-
 const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  downloadMediaMessage
+  downloadMediaMessage,
+  fetchLatestBaileysVersion,
 } = require('@whiskeysockets/baileys');
+const { Sticker, StickerTypes } = require('wa-sticker-formatter');
+const pino = require('pino');
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
 
-const P = require('pino');
-const ffmpeg = require('fluent-ffmpeg');
+const PACK = process.env.PACK_NAME || 'My Stickers';
+const AUTHOR = process.env.AUTHOR || 'Sticker Bot';
+const PHONE = process.env.PHONE_NUMBER;
+const AUTH_DIR = process.env.AUTH_DIR || './auth';
+const MAX_VIDEO_SECONDS = 10;
 
-const PORT = process.env.PORT || 10000;
-const PHONE_NUMBER = process.env.PHONE_NUMBER;
+http
+  .createServer((_, res) => res.end('Sticker bot is running'))
+  .listen(process.env.PORT || 3000);
 
-const SESSION_DIR = process.env.SESSION_DIR || './session';
-
-let reconnectTimer = null;
-let isStarting = false;
-let currentSocket = null;
-
-// Render HTTP server
-http.createServer((req, res) => {
-  res.writeHead(200, {
-    'Content-Type': 'text/plain'
+function extractAudio(videoBuffer) {
+  return new Promise((resolve, reject) => {
+    const id = Date.now() + '-' + Math.random().toString(36).slice(2);
+    const inFile = path.join(os.tmpdir(), `in-${id}.mp4`);
+    const outFile = path.join(os.tmpdir(), `out-${id}.ogg`);
+    fs.writeFileSync(inFile, videoBuffer);
+    const ff = spawn('ffmpeg', [
+      '-y', '-i', inFile, '-vn', '-t', String(MAX_VIDEO_SECONDS),
+      '-c:a', 'libopus', '-b:a', '48k', outFile,
+    ]);
+    ff.on('close', (code) => {
+      try {
+        if (code !== 0 || !fs.existsSync(outFile)) return resolve(null);
+        resolve(fs.readFileSync(outFile));
+      } finally {
+        fs.rmSync(inFile, { force: true });
+        fs.rmSync(outFile, { force: true });
+      }
+    });
+    ff.on('error', reject);
   });
-
-  res.end('WhatsApp Bot is running!');
-}).listen(PORT, '0.0.0.0', () => {
-  console.log(`Server running on port ${PORT}`);
-});
-
-// Start WhatsApp bot
-async function startBot() {
-  if (isStarting) return;
-
-  isStarting = true;
-
-  try {
-    const { state, saveCreds } =
-      await useMultiFileAuthState(SESSION_DIR);
-
-    const sock = makeWASocket({
-      auth: state,
-      logger: P({ level: 'silent' }),
-      printQRInTerminal: false,
-      browser: ['Ubuntu', 'Chrome', '20.0.04'],
-      connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
-      keepAliveIntervalMs: 20000
-    });
-
-    currentSocket = sock;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    let pairingRequested = false;
-
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect } = update;
-
-      if (
-        connection === 'open'
-      ) {
-        console.log('WhatsApp Bot Connected!');
-      }
-
-      if (
-        connection === 'connecting' &&
-        !state.creds.registered &&
-        !pairingRequested &&
-        PHONE_NUMBER
-      ) {
-        pairingRequested = true;
-
-        try {
-          await new Promise(resolve =>
-            setTimeout(resolve, 3000)
-          );
-
-          if (sock !== currentSocket) return;
-
-          const code = await sock.requestPairingCode(
-            PHONE_NUMBER.replace(/[^0-9]/g, '')
-          );
-
-          console.log('PAIRING CODE:', code);
-
-        } catch (error) {
-          console.log(
-            'Pairing error:',
-            error.message
-          );
-
-          pairingRequested = false;
-        }
-      }
-
-      if (connection === 'close') {
-        const status =
-          lastDisconnect?.error?.output?.statusCode;
-
-        console.log('WhatsApp connection closed:', status);
-
-        if (sock !== currentSocket) return;
-
-        isStarting = false;
-
-        if (status === DisconnectReason.loggedOut) {
-          console.log(
-            'WhatsApp logged out. Delete old session and pair again.'
-          );
-          return;
-        }
-
-        if (!reconnectTimer) {
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            startBot();
-          }, 5000);
-        }
-      }
-    });
-
-    // Incoming messages
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-
-      for (const msg of messages) {
-        if (!msg.message || msg.key.fromMe) continue;
-
-        const message =
-          msg.message.extendedTextMessage?.text ||
-          msg.message.videoMessage?.caption ||
-          msg.message.imageMessage?.caption ||
-          msg.message.conversation ||
-          '';
-
-        const command = message.trim().toLowerCase();
-        const chat = msg.key.remoteJid;
-
-        // MENU
-        if (command === '.menu') {
-          await sock.sendMessage(chat, {
-            text:
-`╔══════════════════╗
-       WHATSAPP BOT
-╚══════════════════╝
-
-🎵 .s-audio
-Convert video to audio
-
-🎵 .toaudio
-Convert video to MP3
-
-⚡ .ping
-Check bot status`
-          });
-        }
-
-        // PING
-        else if (command === '.ping') {
-          await sock.sendMessage(chat, {
-            text: 'Pong! Bot is online ⚡'
-          });
-        }
-
-        // VIDEO TO AUDIO
-        else if (
-          command === '.s-audio' ||
-          command === '.toaudio'
-        ) {
-          const video = msg.message.videoMessage;
-
-          if (!video) {
-            await sock.sendMessage(chat, {
-              text: 'Please send a video with caption .s-audio or .toaudio'
-            });
-            continue;
-          }
-
-          const input = path.join(
-            '/tmp',
-            `video-${Date.now()}.mp4`
-          );
-
-          const output = input.replace('.mp4', '.mp3');
-
-          try {
-            await sock.sendMessage(chat, {
-              text: '⏳ Processing your video...'
-            });
-
-            const buffer = await downloadMediaMessage(
-              msg,
-              'buffer',
-              {},
-              {
-                logger: P({ level: 'silent' })
-              }
-            );
-
-            fs.writeFileSync(input, buffer);
-
-            await new Promise((resolve, reject) => {
-              ffmpeg(input)
-                .noVideo()
-                .audioCodec('libmp3lame')
-                .audioBitrate(128)
-                .save(output)
-                .on('end', resolve)
-                .on('error', reject);
-            });
-
-            await sock.sendMessage(chat, {
-              audio: fs.readFileSync(output),
-              mimetype: 'audio/mpeg',
-              fileName: 'audio.mp3'
-            });
-
-            console.log('Audio conversion successful!');
-
-          } catch (error) {
-            console.log('Conversion error:', error);
-
-            await sock.sendMessage(chat, {
-              text: '❌ Failed to process video. Please try again.'
-            });
-
-          } finally {
-            if (fs.existsSync(input)) {
-              fs.unlinkSync(input);
-            }
-
-            if (fs.existsSync(output)) {
-              fs.unlinkSync(output);
-            }
-          }
-        }
-      }
-    });
-
-  } catch (error) {
-    console.log('Bot startup error:', error);
-
-    isStarting = false;
-
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        startBot();
-      }, 10000);
-    }
-  }
 }
 
-startBot();
+const HELP = `*Sticker Bot*
+• Send an image / GIF / video in private chat → sticker automatically
+• In groups: send media with caption *.sticker* or reply to media with *.sticker*
+• *.sticker full* → no cropping
+• *.sticker audio* → animated sticker + the video's sound as a voice note
+(WhatsApp stickers can't hold sound, so audio is sent right after the sticker.)`;
+
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false,
+    browser: ['Ubuntu', 'Chrome', '22.04'],
+  });
+
+  if (!sock.authState.creds.registered) {
+    if (!PHONE) {
+      console.log('Set PHONE_NUMBER env var to pair.');
+    } else {
+      setTimeout(async () => {
+        try {
+          const code = await sock.requestPairingCode(PHONE);
+          console.log('PAIRING CODE:', code);
+          console.log('WhatsApp > Linked devices > Link with phone number > enter the code');
+        } catch (e) {
+          console.log('Pairing failed:', e.message);
+        }
+      }, 3000);
+    }
+  }
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
+    if (connection === 'open') console.log('Connected to WhatsApp');
+    if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) {
+        console.log('Logged out. Clear the auth folder and pair again.');
+      } else {
+        console.log('Reconnecting...');
+        start();
+      }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    const msg = messages[0];
+    if (!msg?.message || msg.key.fromMe) return;
+
+    const jid = msg.key.remoteJid;
+    const isGroup = jid.endsWith('@g.us');
+    const m = msg.message;
+
+    const text = (
+      m.conversation ||
+      m.extendedTextMessage?.text ||
+      m.imageMessage?.caption ||
+      m.videoMessage?.caption ||
+      ''
+    ).trim().toLowerCase();
+
+    if (text === '.help' || text === '.start') {
+      return sock.sendMessage(jid, { text: HELP }, { quoted: msg });
+    }
+
+    let target = null;
+    if (m.imageMessage || m.videoMessage) {
+      target = msg;
+    } else {
+      const ctx = m.extendedTextMessage?.contextInfo;
+      if (ctx?.quotedMessage && (ctx.quotedMessage.imageMessage || ctx.quotedMessage.videoMessage)) {
+        target = {
+          key: { remoteJid: jid, id: ctx.stanzaId, participant: ctx.participant },
+          message: ctx.quotedMessage,
+        };
+      }
+    }
+    if (!target) return;
+
+    const isCommand = text.startsWith('.sticker') || text.startsWith('.s ') || text === '.s';
+    if (isGroup && !isCommand) return;
+    if (!isGroup && text && !isCommand) return;
+
+    const wantsFull = text.includes('full');
+    const wantsAudio = text.includes('audio');
+    const media = target.message.imageMessage || target.message.videoMessage;
+    const isVideo = !!target.message.videoMessage;
+
+    if (isVideo && media.seconds > MAX_VIDEO_SECONDS) {
+      return sock.sendMessage(jid, { text: `Video too long. Max ${MAX_VIDEO_SECONDS} seconds.` }, { quoted: msg });
+    }
+
+    try {
+      const buffer = await downloadMediaMessage(target, 'buffer', {}, {
+        logger: pino({ level: 'silent' }),
+        reuploadRequest: sock.updateMediaMessage,
+      });
+
+      const sticker = new Sticker(buffer, {
+        pack: PACK,
+        author: AUTHOR,
+        type: wantsFull ? StickerTypes.FULL : StickerTypes.CROPPED,
+        quality: 50,
+      });
+      await sock.sendMessage(jid, { sticker: await sticker.toBuffer() }, { quoted: msg });
+
+      if (isVideo && wantsAudio) {
+        const audio = await extractAudio(buffer);
+        if (audio) {
+          await sock.sendMessage(
+            jid,
+            { audio, mimetype: 'audio/ogg; codecs=opus', ptt: true },
+            { quoted: msg }
+          );
+        } else {
+          await sock.sendMessage(jid, { text: 'That video has no audio track.' }, { quoted: msg });
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      await sock.sendMessage(jid, { text: 'Could not make the sticker. Try a different file.' }, { quoted: msg });
+    }
+  });
+}
+
+start();
