@@ -19,8 +19,31 @@ const PHONE = process.env.PHONE_NUMBER;
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const MAX_VIDEO_SECONDS = 10;
 
+let currentSock = null;
+
 http
-  .createServer((_, res) => res.end('Sticker bot is running'))
+  .createServer(async (req, res) => {
+    if (req.url === '/pair') {
+      if (!currentSock || !PHONE || currentSock.authState.creds.registered) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end('Already linked, or not ready yet. Wait 20 seconds and reload.');
+      }
+      try {
+        const code = await currentSock.requestPairingCode(PHONE);
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        return res.end(
+          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<h1 style="font-size:20vw;font-family:monospace;text-align:center">${code}</h1>` +
+          `<p style="text-align:center;font-size:5vw">Type this in WhatsApp now</p>`
+        );
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        return res.end('Failed: ' + e.message);
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Sticker bot is running');
+  })
   .listen(process.env.PORT || 3000);
 
 function extractAudio(videoBuffer) {
@@ -64,22 +87,7 @@ async function start() {
     printQRInTerminal: false,
     browser: ['Ubuntu', 'Chrome', '22.04'],
   });
-
-  if (!sock.authState.creds.registered) {
-    if (!PHONE) {
-      console.log('Set PHONE_NUMBER env var to pair.');
-    } else {
-      setTimeout(async () => {
-        try {
-          const code = await sock.requestPairingCode(PHONE);
-          console.log('PAIRING CODE:', code);
-          console.log('WhatsApp > Linked devices > Link with phone number > enter the code');
-        } catch (e) {
-          console.log('Pairing failed:', e.message);
-        }
-      }, 3000);
-    }
-  }
+  currentSock = sock;
 
   sock.ev.on('creds.update', saveCreds);
 
